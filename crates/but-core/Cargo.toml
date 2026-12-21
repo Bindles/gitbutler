@@ -28,7 +28,7 @@ unicode-segmentation.workspace = true
 gix = { workspace = true, features = [
     "dirwalk",
     "credentials",
-    "parallel",
+    "max-performance",
     "serde",
     "status",
     "merge",

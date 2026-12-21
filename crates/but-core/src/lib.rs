@@ -335,10 +335,7 @@ impl std::fmt::Display for Reference {
 ///
 /// As it depends on the size of the tree, the index will be loaded for that.
 pub fn open_repo_for_merging(path: impl Into<PathBuf>) -> anyhow::Result<gix::Repository> {
-    let mut repo = gix::open(path)?;
-    let bytes = repo.compute_object_cache_size_for_tree_diffs(&***repo.index_or_empty()?);
-    repo.object_cache_size_if_unset(bytes);
-    Ok(repo)
+    gix::open(path)?.for_tree_diffing()
 }
 
 /// An entry in the worktree that changed and thus is eligible to being committed.

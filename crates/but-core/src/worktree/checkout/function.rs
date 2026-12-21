@@ -109,6 +109,7 @@ fn write_merged_worktree(
     // Reopen to ensure that there is no "object memory" (i.e. all object
     // writes actually happen on disk).
     let mut repo = gix::open(repo.git_dir())?;
+    repo.set_delta_base_cache_limit_if_unset()?;
     // Like Git, don't write over an unresolved conflict, as the write would replace its stages.
     let mut conflicted: Vec<_> = index
         .entries

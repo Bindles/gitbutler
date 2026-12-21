@@ -86,6 +86,11 @@ pub trait RepositoryExt: Sized {
     /// This means it needs an object cache relative to the amount of files in the repository.
     fn for_tree_diffing(self) -> anyhow::Result<Self>;
 
+    /// Use Git's 96 MiB delta-base cache default in memory for fully trusted repositories.
+    /// This can greatly speed up diffs by avoiding repeated reconstruction of packed delta bases.
+    /// Existing limits, including zero, take precedence.
+    fn set_delta_base_cache_limit_if_unset(&mut self) -> anyhow::Result<()>;
+
     /// Create a tree that represents the current worktree and index state on top of `HEAD^{tree}`.
     ///
     /// This includes conflicted index entries and optionally skips untracked files larger than
@@ -209,9 +214,22 @@ impl RepositoryExt for gix::Repository {
     }
 
     fn for_tree_diffing(mut self) -> anyhow::Result<Self> {
+        self.set_delta_base_cache_limit_if_unset()?;
         let bytes = self.compute_object_cache_size_for_tree_diffs(&***self.index_or_empty()?);
         self.object_cache_size_if_unset(bytes);
         Ok(self)
+    }
+
+    fn set_delta_base_cache_limit_if_unset(&mut self) -> anyhow::Result<()> {
+        let key = &gix::config::tree::Core::DELTA_BASE_CACHE_LIMIT;
+        if self.git_dir_trust() == gix::sec::Trust::Full
+            && self.config_snapshot().string_implicit(*key).is_none()
+        {
+            let mut config = self.config_snapshot_mut();
+            config.set_value(key, "96m")?;
+            config.commit()?;
+        }
+        Ok(())
     }
 
     fn create_wd_tree(&self, untracked_limit_in_bytes: u64) -> anyhow::Result<gix::ObjectId> {

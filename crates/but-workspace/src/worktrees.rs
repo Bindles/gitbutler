@@ -86,7 +86,9 @@ pub fn open_worktree_repo(repo: &gix::Repository, name: &BStr) -> anyhow::Result
     let proxy = repo
         .worktree_proxy_by_id(name)?
         .with_context(|| format!("Worktree {name} does not exist"))?;
-    proxy.into_repo().map_err(Into::into)
+    let mut repo = proxy.into_repo()?;
+    repo.set_delta_base_cache_limit_if_unset()?;
+    Ok(repo)
 }
 
 /// The time of the newest reflog entry of the linked worktree named `name`, across its own

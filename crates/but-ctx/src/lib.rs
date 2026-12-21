@@ -451,7 +451,7 @@ impl Context {
     pub fn with_repo(mut self, mut repo: gix::Repository) -> anyhow::Result<Self> {
         let changed = ProjectMeta::port_if_needed(&repo)?;
         if changed {
-            repo.reload()?;
+            repo.reload()?.set_delta_base_cache_limit_if_unset()?;
         }
         self.repo.assign(repo);
         Ok(self)
@@ -720,7 +720,10 @@ impl Context {
         &mut self,
         _perm: &mut RepoExclusive,
     ) -> anyhow::Result<()> {
-        self.repo.get_mut()?.reload()?;
+        self.repo
+            .get_mut()?
+            .reload()?
+            .set_delta_base_cache_limit_if_unset()?;
         self.invalidate_workspace_cache()
     }
 
@@ -887,7 +890,9 @@ fn open_repo(gitdir: &Path, repo_open_mode: RepoOpenMode) -> anyhow::Result<gix:
         gix::config::tree::gitoxide::Committer::EMAIL_FALLBACK
             .validated_assignment("gitbutler@gitbutler.com".into())?,
     ]);
-    Ok(gix::open_opts(gitdir, options)?)
+    let mut repo = gix::open_opts(gitdir, options)?;
+    repo.set_delta_base_cache_limit_if_unset()?;
+    Ok(repo)
 }
 
 #[instrument(level = "trace")]
