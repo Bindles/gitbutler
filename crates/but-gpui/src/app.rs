@@ -5756,6 +5756,12 @@ impl Render for AppView {
             .is_some_and(|e| e.update_feed.is_some());
         // The navigator out over the detail, over the status bar too.
         let peeking = self.peek.open || self.peek.slide.closing(now);
+        // An unmounted navigator can't report that its drawer left the screen.
+        if !peeking && !self.navigator_open && !navigator_sliding {
+            self.store.update(cx, |store, cx| {
+                store.set_drawer_rows(window.window_handle().window_id(), Vec::new(), cx)
+            });
+        }
         let root = div()
             .id("root")
             .role(Role::Application)

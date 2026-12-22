@@ -667,6 +667,8 @@ pub struct Navigator {
     pub(crate) list: ListState,
     /// The list the drawer draws the projects not watched in.
     pub(crate) drawer_list: ListState,
+    /// Project headings inside the clip of both lists this frame.
+    visible_projects: Rc<RefCell<Vec<ProjectId>>>,
     /// The room above the drawer at the list's end, and its card's height, as last worked out:
     /// see [`Self::fit_footer`].
     footer: Cell<(f32, f32)>,
@@ -939,6 +941,7 @@ impl Navigator {
             // Its last item, after the rows, is the drawer: see `drawer_footer`.
             list: ListState::new(1, ListAlignment::Top, fixed(56.)),
             drawer_list: ListState::new(0, ListAlignment::Top, fixed(56.)),
+            visible_projects: Rc::default(),
             footer: Cell::new((0., 0.)),
             drawer_open: HashSet::new(),
             drawing_drawer: Cell::new(false),
@@ -3118,15 +3121,8 @@ impl Navigator {
     fn toggle_in_drawer(&mut self, id: &ProjectId, cx: &mut Context<Self>) {
         if !self.drawer_open.remove(id) {
             self.drawer_open.insert(id.clone());
-            let id = id.clone();
-            self.store.update(cx, |store, cx| {
-                if store
-                    .project(&id)
-                    .is_some_and(|entry| entry.workspace.is_none())
-                {
-                    store.reload(&id, cx);
-                }
-            });
+            self.store
+                .update(cx, |store, cx| store.read_unwatched(id, false, cx));
         }
         cx.notify();
     }
@@ -3218,6 +3214,25 @@ impl Navigator {
                     .pt(dp(CARD_PADDING))
             })
             .when(ends, |el| el.pb(dp(CARD_PADDING)))
+            // The list measures rows ahead of the viewport. Check the heading itself,
+            // inside its padding, against the clip shared by the drawer and the outer list.
+            .map(|el| {
+                let Some(Row::Item(Selection::Project(id))) = rows.get(ix) else {
+                    return el;
+                };
+                if self.folds.closing(&Fold::Drawer) {
+                    return el;
+                }
+                let visible = self.visible_projects.clone();
+                let id = id.clone();
+                el.on_children_prepainted(move |children, window, _| {
+                    if let Some(heading) = children.first()
+                        && !heading.intersect(&window.content_mask().bounds).is_empty()
+                    {
+                        visible.borrow_mut().push(id.clone());
+                    }
+                })
+            })
             .child(row)
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
@@ -4898,6 +4913,15 @@ impl Render for Navigator {
         if self.prepare(RowsIn::List, window, cx) || !self.list_drawn() || self.travel_frame() {
             window.request_animation_frame();
         }
+        // Report even an empty frame when the drawer closes or scrolls out of view.
+        let visible = self.visible_projects.clone();
+        let store = self.store.clone();
+        let window_id = window.window_handle().window_id();
+        cx.defer(move |cx| {
+            store.update(cx, |store, cx| {
+                store.set_drawer_rows(window_id, visible.take(), cx)
+            });
+        });
         let theme = Theme::get(cx).clone();
         let store = self.store.read(cx);
         let empty = store.projects_loaded && store.projects.is_empty();

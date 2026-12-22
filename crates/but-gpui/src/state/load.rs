@@ -22,6 +22,33 @@ use crate::transfer::{Changes, Move, Moving, Stop, Target};
 /// files changed, and which of its files.
 pub(super) type Change = (ProjectId, bool, Checkout, Vec<Arc<str>>);
 
+/// A drawer read can become a foreground read while in flight. Only the latter needs locks.
+pub(super) enum Loading {
+    Drawer,
+    Foreground,
+}
+
+#[derive(Default)]
+pub(super) struct DrawerReads {
+    window: Option<WindowId>,
+    visible: Vec<ProjectId>,
+    delay: Option<Task<()>>,
+    reading: bool,
+}
+
+impl DrawerReads {
+    fn next(
+        &self,
+        shown: &HashSet<WindowId>,
+        unread: impl Fn(&ProjectId) -> bool,
+    ) -> Option<ProjectId> {
+        if self.reading || self.delay.is_some() || !shown.contains(&self.window?) {
+            return None;
+        }
+        self.visible.iter().find(|id| unread(id)).cloned()
+    }
+}
+
 /// What a reload reads again: everything, the commits and branches, or just the uncommitted
 /// files of the checkouts that changed.
 #[derive(Debug, Default)]
@@ -159,6 +186,9 @@ impl Store {
         let shown = self.hidden && !hidden;
         self.hidden = hidden;
         self.show_terminals(cx);
+        if visible && self.drawer.window == Some(window) {
+            self.read_next_row(cx);
+        }
         if self.hidden {
             // Drawn once more, for what moves on screen to stop.
             cx.notify();
@@ -243,7 +273,7 @@ impl Store {
                     gone: false,
                     target_choice: None,
                     commits_above: None,
-                    loading: false,
+                    loading: None,
                     queued: None,
                     watcher: None,
                 }
@@ -276,6 +306,8 @@ impl Store {
         }
         self.projects_loaded = true;
         if changed {
+            // A moved folder can need a fresh read under the same visible id.
+            self.drawer.visible.clear();
             self.save_soon(cx);
         }
         // A selected project that went, as when removed, leaves the first open one selected.
@@ -285,14 +317,12 @@ impl Store {
             self.select(first.map(|entry| Selection::Project(entry.id.clone())), cx);
         }
 
-        // The watched open, with a watcher; the hidden are read once, so their rows say what's
-        // in them as a watched project's do.
-        let (watched, hidden): (Vec<_>, Vec<_>) =
-            (open.into_iter()).partition(|id| self.project(id).is_some_and(|entry| entry.expanded));
-        for id in &watched {
-            self.open_project(id, cx);
+        // The navigator asks for the others as their rows come into view.
+        for id in open {
+            if self.project(&id).is_some_and(|entry| entry.expanded) {
+                self.open_project(&id, cx);
+            }
         }
-        self.read_hidden(hidden, cx);
         if first_load {
             let place = saved::place_to_restore(&restored, |id| {
                 self.project(id).is_some_and(|entry| entry.expanded)
@@ -641,7 +671,7 @@ impl Store {
         let project = entry.project.clone();
         // Hold off reloads until the project is ready, unless a load runs already, as one an
         // unwatched project's page started: that one holds them off, and lands as usual.
-        let held = !std::mem::replace(&mut entry.loading, true);
+        let held = entry.loading.replace(Loading::Foreground).is_none();
         let changes = self.changes.clone();
         let id = id.clone();
         cx.spawn(async move |this, cx| {
@@ -668,7 +698,7 @@ impl Store {
                 };
                 // The full reload below reads whatever was asked for meanwhile.
                 if held {
-                    entry.loading = false;
+                    entry.loading = None;
                     entry.queued = None;
                 }
                 match watcher {
@@ -737,39 +767,88 @@ impl Store {
         .detach();
     }
 
-    /// Read the projects `ids` that nothing has read yet, a few at a time. All at once, a long
-    /// list opens more files than the 256 macOS allows an app by default. One at a time, a slow
-    /// project would hold up the rest.
-    fn read_hidden(&self, ids: Vec<ProjectId>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            futures::stream::iter(ids)
-                .for_each_concurrent(4, |id| {
-                    let read = this.update(cx, |store, cx| {
-                        let unread = (store.project(&id)).is_some_and(|entry| {
-                            entry.workspace.is_none() && entry.error.is_none()
-                        });
-                        unread.then(|| store.load_task(&id, Reload::full(), cx))
-                    });
-                    async move {
-                        if let Ok(Some(read)) = read {
-                            read.await;
-                        }
-                    }
+    /// Replace the drawer's demand, even while a read runs. Only the delay can be cancelled.
+    pub fn set_drawer_rows(
+        &mut self,
+        window: WindowId,
+        visible: Vec<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer.window = Some(window);
+        if self.drawer.visible == visible {
+            return;
+        }
+        self.drawer.visible = visible;
+        self.drawer.delay = None;
+        if !self.drawer.visible.is_empty() {
+            self.drawer.delay = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                this.update(cx, |store, cx| {
+                    store.drawer.delay = None;
+                    store.read_next_row(cx);
                 })
-                .await;
+                .ok();
+            }));
+        }
+    }
+
+    fn read_next_row(&mut self, cx: &mut Context<Self>) {
+        let unread = |id: &ProjectId| {
+            self.project(id).is_some_and(|entry| {
+                !entry.expanded
+                    && entry.workspace.is_none()
+                    && entry.error.is_none()
+                    && entry.loading.is_none()
+                    && !self.busy_in(id)
+            })
+        };
+        let Some(id) = self.drawer.next(&self.shown_windows, unread) else {
+            return;
+        };
+        self.drawer.reading = true;
+        let read = self.load_task(&id, Reload::full(), Loading::Drawer, cx);
+        cx.spawn(async move |this, cx| {
+            read.await;
+            this.update(cx, |store, cx| {
+                store.drawer.reading = false;
+                store.read_next_row(cx);
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// Selecting or unfolding a project needs its locks too, even if the drawer started the read.
+    pub fn read_unwatched(&mut self, id: &ProjectId, refresh: bool, cx: &mut Context<Self>) {
+        let Some(entry) = self.project_mut(id).filter(|entry| !entry.expanded) else {
+            return;
+        };
+        if entry.loading.is_some() {
+            entry.loading = Some(Loading::Foreground);
+        } else if refresh || entry.workspace.is_none() {
+            self.reload(id, cx);
+        } else if !self.locks.contains_key(id) && !self.locks_reading.contains_key(id) {
+            self.read_locks(id, cx);
+        }
     }
 
     /// Load `id` again: all of it; or its commits and branches, keeping the files shown but
     /// for those `reload` names; or just those files, on top of the commits shown.
     pub(super) fn load(&mut self, id: &ProjectId, reload: Reload, cx: &mut Context<Self>) {
-        self.load_task(id, reload, cx).detach();
+        self.load_task(id, reload, Loading::Foreground, cx).detach();
     }
 
     /// [`Store::load`], as a task that ends once what it read has landed, or at once when that's
     /// left to a load or an operation under way.
-    fn load_task(&mut self, id: &ProjectId, reload: Reload, cx: &mut Context<Self>) -> Task<()> {
+    fn load_task(
+        &mut self,
+        id: &ProjectId,
+        reload: Reload,
+        loading: Loading,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         // While an operation changes `id`, the reload after it reads this too, and loading
         // now would only queue in front of that one.
         if let Some(running) = self.loads_wait_on(id) {
@@ -781,11 +860,11 @@ impl Store {
             self.settled(id, cx);
             return Task::ready(());
         };
-        if entry.loading {
+        if entry.loading.is_some() {
             entry.queued.get_or_insert_default().merge(reload);
             return Task::ready(());
         }
-        entry.loading = true;
+        entry.loading = Some(loading);
         // Only a project with nothing loaded yet shows that it's loading, so other loads start
         // without a redraw.
         if entry.workspace.is_none() {
@@ -824,13 +903,15 @@ impl Store {
                     store.settled(&id, cx);
                     return;
                 };
-                entry.loading = false;
+                let loading = entry.loading.take();
                 let queued = entry.queued.take();
                 let first_read = entry.workspace.is_none();
                 match result {
                     Ok(workspace) => {
                         store.workspace_loaded(&id, workspace, fresh, cx);
-                        store.read_locks(&id, cx);
+                        if matches!(loading, Some(Loading::Foreground)) {
+                            store.read_locks(&id, cx);
+                        }
                     }
                     Err(err) => entry.failed(&err, failure),
                 }
@@ -1354,6 +1435,38 @@ mod tests {
     use crate::backend::model::build::{branch, full, workspace, worktree};
     use crate::backend::{CommitId, Workspace, short_ref};
     use crate::state::Selection;
+
+    #[test]
+    fn drawer_reads_follow_the_current_viewport_one_at_a_time() {
+        let window = gpui::WindowId::from(1);
+        let shown = std::collections::HashSet::from([window]);
+        let mut drawer = super::DrawerReads {
+            window: Some(window),
+            visible: vec!["slow".into(), "passed".into()],
+            delay: Some(gpui::Task::ready(())),
+            ..Default::default()
+        };
+        let next = |drawer: &super::DrawerReads| drawer.next(&shown, |id| id != "loaded");
+        assert_eq!(next(&drawer), None, "scrolling hasn't settled");
+        drawer.delay = None;
+        assert_eq!(next(&drawer).as_deref(), Some("slow"), "top row first");
+        drawer.reading = true;
+        drawer.visible = vec!["loaded".into(), "new".into()];
+        assert_eq!(next(&drawer), None, "the old read can finish");
+        drawer.reading = false;
+        assert_eq!(
+            drawer.next(&Default::default(), |_| true),
+            None,
+            "the navigator window is hidden"
+        );
+        assert_eq!(
+            next(&drawer).as_deref(),
+            Some("new"),
+            "skip cached and scrolled-away rows"
+        );
+        drawer.visible.clear();
+        assert_eq!(next(&drawer), None, "closing the drawer leaves no backlog");
+    }
 
     #[test]
     fn worktrees_keep_their_order_with_new_ones_last() {
